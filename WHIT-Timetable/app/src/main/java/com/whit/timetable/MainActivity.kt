@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -121,6 +122,20 @@ class MainActivity : Activity() {
         header.addView(editButton)
         header.addView(settingsButton)
         root.addView(header)
+
+        // 快捷入口：一键给本周每天加一节晚自习
+        val quickBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8f) }
+        }
+        val lateStudyButton = actionButton("+ 添加晚自习", Ui.ACCENT, 0xFFE6ECFA.toInt())
+        lateStudyButton.setOnClickListener { openLateStudyDialog() }
+        quickBar.addView(lateStudyButton)
+        root.addView(quickBar)
 
         // 今日摘要卡片
         val todayCard = LinearLayout(this).apply {
@@ -694,6 +709,155 @@ class MainActivity : Activity() {
         val weeks = Course.weeksToText(other.weeks)
         return "与「${other.name}」（第${weeks}周 周${"一二三四五六日"[other.day - 1]} " +
             "第${other.startSection}-${other.endSection}节）时间冲突"
+    }
+
+    /**
+     * 一键给正在查看的这一周的周一到周日各留一节「晚自习」（默认第 9-10 节），
+     * 教室先留空，之后长按课程补填；已经存在的晚自习只会更新教室。
+     */
+    private fun openLateStudyDialog() {
+        if (courses.none { !it.custom }) {
+            Toast.makeText(this, "请先「同步」导入教务课表，再添加晚自习", Toast.LENGTH_LONG).show()
+            return
+        }
+        val targetWeek = week
+        val startSection = 9
+        val endSection = 10
+        val all = store.loadCourses()
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.rounded(this@MainActivity, Ui.SURFACE, 18f)
+            setPadding(dp(18f), dp(16f), dp(18f), dp(16f))
+        }
+        card.addView(Ui.text(this, "添加晚自习", 16f, Ui.TEXT_PRIMARY, bold = true))
+        card.addView(
+            Ui.text(
+                this,
+                "第 $targetWeek 周 · 第 $startSection-$endSection 节，教室可以先留空",
+                11f, Ui.TEXT_SECONDARY
+            ).apply { setPadding(0, dp(4f), 0, dp(10f)) }
+        )
+
+        val roomFields = LinkedHashMap<Int, EditText>()
+        for (d in 1..7) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(3f), 0, dp(3f))
+            }
+            row.addView(
+                Ui.text(
+                    this, "周${"一二三四五六日"[d - 1]}", 12f, Ui.TEXT_PRIMARY,
+                    bold = true, gravity = Gravity.CENTER_VERTICAL
+                ).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(48f), LinearLayout.LayoutParams.WRAP_CONTENT)
+                }
+            )
+            val existing = all.firstOrNull {
+                it.custom && it.name == "晚自习" && it.day == d &&
+                    it.startSection == startSection && it.endSection == endSection &&
+                    it.weeks.contains(targetWeek)
+            }
+            val field = EditText(this).apply {
+                hint = "教室，可留空"
+                setText(existing?.room.orEmpty())
+                textSize = 12f
+                setSingleLine()
+                background = Ui.rounded(this@MainActivity, 0xFFF6F8FA.toInt(), 10f, 1f, Ui.LINE)
+                setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            roomFields[d] = field
+            row.addView(field)
+            card.addView(row)
+        }
+
+        val dialog = Dialog(this)
+        var saveListener: () -> Unit = {}
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12f), 0, 0)
+        }
+        val cancel = Ui.text(this, "取消", 13f, Ui.TEXT_SECONDARY, bold = true, gravity = Gravity.CENTER)
+            .apply {
+                background = Ui.rounded(this@MainActivity, 0xFFF6F8FA.toInt(), 14f, 1f, Ui.LINE)
+                layoutParams = LinearLayout.LayoutParams(0, dp(42f), 1f).apply { marginEnd = dp(8f) }
+                setOnClickListener { dialog.dismiss() }
+            }
+        val save = Ui.text(this, "保存", 13f, Color.WHITE, bold = true, gravity = Gravity.CENTER)
+            .apply {
+                background = Ui.rounded(this@MainActivity, Ui.ACCENT, 14f)
+                layoutParams = LinearLayout.LayoutParams(0, dp(42f), 1f)
+                setOnClickListener { saveListener() }
+            }
+        bar.addView(cancel)
+        bar.addView(save)
+        card.addView(bar)
+
+        saveListener = saveNight@{
+            val list = store.loadCourses().toMutableList()
+            var added = 0
+            var updated = 0
+            val skipped = mutableListOf<String>()
+            for (d in 1..7) {
+                val room = roomFields[d]?.text?.toString()?.trim().orEmpty()
+                val index = list.indexOfFirst {
+                    it.custom && it.name == "晚自习" && it.day == d &&
+                        it.startSection == startSection && it.endSection == endSection &&
+                        it.weeks.contains(targetWeek)
+                }
+                if (index >= 0) {
+                    if (list[index].room != room) {
+                        list[index] = list[index].copy(room = room)
+                        updated++
+                    }
+                    continue
+                }
+                val clash = list.firstOrNull {
+                    it.day == d && it.weeks.contains(targetWeek) &&
+                        it.startSection <= endSection && it.endSection >= startSection
+                }
+                if (clash != null) {
+                    skipped.add("周${"一二三四五六日"[d - 1]}")
+                    continue
+                }
+                list.add(
+                    Course(
+                        name = "晚自习",
+                        teacher = "",
+                        room = room,
+                        day = d,
+                        startSection = startSection,
+                        endSection = endSection,
+                        weeks = setOf(targetWeek),
+                        colorIndex = Math.floorMod("晚自习".hashCode(), Ui.COURSE_COLORS.size),
+                        id = UUID.randomUUID().toString(),
+                        custom = true
+                    )
+                )
+                added++
+            }
+            saveList(list)
+            val message = buildString {
+                append("已添加 $added 节晚自习")
+                if (updated > 0) append("，更新 $updated 节教室")
+                if (skipped.isNotEmpty()) append("；${skipped.joinToString("、")}本来就有课，已跳过")
+            }
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            dialog.dismiss()
+        }
+
+        dialog.setContentView(card)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            val width = (resources.displayMetrics.widthPixels * 0.92f).toInt()
+            setLayout(width, LinearLayout.LayoutParams.WRAP_CONTENT)
+            attributes = attributes.apply { dimAmount = 0.35f }
+        }
+        dialog.show()
     }
 
     private fun saveList(list: List<Course>) {
