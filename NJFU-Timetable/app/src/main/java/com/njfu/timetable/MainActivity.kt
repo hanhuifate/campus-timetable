@@ -121,21 +121,10 @@ class MainActivity : Activity() {
         header.addView(syncButton)
         header.addView(editButton)
         header.addView(settingsButton)
-        root.addView(header)
-
-        // 快捷入口：一键给本周每天加一节晚自习
-        val quickBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8f) }
-        }
-        val lateStudyButton = actionButton("+ 添加晚自习", Ui.ACCENT, 0xFFE6ECFA.toInt())
+        val lateStudyButton = actionButton("+", Ui.ACCENT, 0xFFE6ECFA.toInt())
         lateStudyButton.setOnClickListener { openLateStudyDialog() }
-        quickBar.addView(lateStudyButton)
-        root.addView(quickBar)
+        header.addView(lateStudyButton)
+        root.addView(header)
 
         // 今日摘要卡片
         val todayCard = LinearLayout(this).apply {
@@ -732,11 +721,12 @@ class MainActivity : Activity() {
         card.addView(
             Ui.text(
                 this,
-                "第 $targetWeek 周 · 第 $startSection-$endSection 节，教室可以先留空",
+                "第 $targetWeek 周 · 第 $startSection-$endSection 节，填了教室才添加；当天有课的显示原教室",
                 11f, Ui.TEXT_SECONDARY
             ).apply { setPadding(0, dp(4f), 0, dp(10f)) }
         )
 
+        val clashRooms = mutableMapOf<Int, String>()
         val roomFields = LinkedHashMap<Int, EditText>()
         for (d in 1..7) {
             val row = LinearLayout(this).apply {
@@ -757,14 +747,28 @@ class MainActivity : Activity() {
                     it.startSection == startSection && it.endSection == endSection &&
                     it.weeks.contains(targetWeek)
             }
+            // 这一天该时段已经有别的课：只把原教室显示出来，保存时跳过。
+            val clash = if (existing == null) {
+                all.firstOrNull {
+                    it.day == d && it.weeks.contains(targetWeek) &&
+                        it.startSection <= endSection && it.endSection >= startSection
+                }
+            } else {
+                null
+            }
+            if (clash != null) clashRooms[d] = clash.room
             val field = EditText(this).apply {
-                hint = "教室，可留空"
-                setText(existing?.room.orEmpty())
+                hint = if (clash != null) "这节课已有安排" else "教室，可留空"
+                setText(if (clash != null) clash.room else existing?.room.orEmpty())
                 textSize = 12f
                 setSingleLine()
                 background = Ui.rounded(this@MainActivity, 0xFFF6F8FA.toInt(), 10f, 1f, Ui.LINE)
                 setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                if (clash != null) {
+                    isEnabled = false
+                    setTextColor(Ui.TEXT_SECONDARY)
+                }
             }
             roomFields[d] = field
             row.addView(field)
@@ -801,6 +805,10 @@ class MainActivity : Activity() {
             var updated = 0
             val skipped = mutableListOf<String>()
             for (d in 1..7) {
+                if (clashRooms.containsKey(d)) {
+                    skipped.add("周${"一二三四五六日"[d - 1]}")
+                    continue
+                }
                 val room = roomFields[d]?.text?.toString()?.trim().orEmpty()
                 val index = list.indexOfFirst {
                     it.custom && it.name == "晚自习" && it.day == d &&
@@ -814,14 +822,8 @@ class MainActivity : Activity() {
                     }
                     continue
                 }
-                val clash = list.firstOrNull {
-                    it.day == d && it.weeks.contains(targetWeek) &&
-                        it.startSection <= endSection && it.endSection >= startSection
-                }
-                if (clash != null) {
-                    skipped.add("周${"一二三四五六日"[d - 1]}")
-                    continue
-                }
+                // 教室留空就当这天不排晚自习。
+                if (room.isEmpty()) continue
                 list.add(
                     Course(
                         name = "晚自习",
@@ -840,8 +842,12 @@ class MainActivity : Activity() {
             }
             saveList(list)
             val message = buildString {
-                append("已添加 $added 节晚自习")
-                if (updated > 0) append("，更新 $updated 节教室")
+                if (added == 0 && updated == 0) {
+                    append("没有新增晚自习")
+                } else {
+                    append("已添加 $added 节晚自习")
+                    if (updated > 0) append("，更新 $updated 节教室")
+                }
                 if (skipped.isNotEmpty()) append("；${skipped.joinToString("、")}本来就有课，已跳过")
             }
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
