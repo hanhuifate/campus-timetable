@@ -86,6 +86,11 @@ class AppPrefs(context: Context) {
         get() = sp.getString("username", "") ?: ""
         set(value) = sp.edit().putString("username", value.trim()).apply()
 
+    /** 晚自习导入用的班号，默认取学号前 8 位。 */
+    var lateClassNo: String
+        get() = sp.getString("lateClassNo", "") ?: ""
+        set(value) = sp.edit().putString("lateClassNo", value.trim()).apply()
+
     var password: String
         get() = Crypto.decrypt(sp.getString("password", "") ?: "")
         set(value) = sp.edit().putString("password", Crypto.encrypt(value)).apply()

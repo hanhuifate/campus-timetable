@@ -10,6 +10,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.EditText
@@ -21,6 +23,7 @@ import com.njfu.timetable.data.AppPrefs
 import com.njfu.timetable.data.Course
 import com.njfu.timetable.data.SectionTimes
 import com.njfu.timetable.data.TimetableStore
+import com.njfu.timetable.data.XlsxReader
 import com.njfu.timetable.reminder.ReminderNotifier
 import com.njfu.timetable.reminder.ReminderScheduler
 import com.njfu.timetable.sync.SyncEngine
@@ -702,6 +705,42 @@ class MainActivity : Activity() {
      * 一键给正在查看的这一周的周一到周日各留一节「晚自习」（默认第 9-10 节），
      * 教室先留空，之后长按课程补填；已经存在的晚自习只会更新教室。
      */
+    /** 正在等待从文件导入晚自习的回调。 */
+    private var pendingLateImport: ((String?, Int?, Map<Int, String>) -> Unit)? = null
+
+    private fun displayName(uri: android.net.Uri): String {
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) return cursor.getString(0) ?: ""
+                }
+        }
+        return uri.lastPathSegment.orEmpty()
+    }
+
+    /** 从「第十五周晚自习安排表.xlsx」这样的文件名里取出周次。 */
+    private fun parseWeekFromName(name: String): Int? {
+        val match = Regex("第([一二三四五六七八九十〇零\\d]+)周").find(name) ?: return null
+        val raw = match.groupValues[1]
+        val value = raw.toIntOrNull() ?: chineseNumber(raw) ?: return null
+        return value.takeIf { it in 1..40 }
+    }
+
+    private fun chineseNumber(text: String): Int? {
+        val digits = mapOf(
+            '一' to 1, '二' to 2, '三' to 3, '四' to 4, '五' to 5,
+            '六' to 6, '七' to 7, '八' to 8, '九' to 9
+        )
+        val ten = text.indexOf('十')
+        if (ten >= 0) {
+            val tens = if (ten == 0) 1 else digits[text[ten - 1]] ?: return null
+            val ones = if (ten == text.length - 1) 0 else digits[text[ten + 1]] ?: return null
+            return tens * 10 + ones
+        }
+        val first = text.firstOrNull() ?: return null
+        return digits[first]
+    }
+
     private fun openLateStudyDialog() {
         if (courses.none { !it.custom }) {
             Toast.makeText(this, "请先「同步」导入教务课表，再添加晚自习", Toast.LENGTH_LONG).show()
@@ -717,11 +756,61 @@ class MainActivity : Activity() {
             background = Ui.rounded(this@MainActivity, Ui.SURFACE, 18f)
             setPadding(dp(18f), dp(16f), dp(18f), dp(16f))
         }
-        card.addView(Ui.text(this, "添加晚自习", 16f, Ui.TEXT_PRIMARY, bold = true))
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(
+            Ui.text(this, "添加晚自习", 16f, Ui.TEXT_PRIMARY, bold = true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        val importButton = Ui.text(this, "从文件导入", 11f, Ui.ACCENT, bold = true, gravity = Gravity.CENTER)
+            .apply {
+                background = Ui.rounded(this@MainActivity, 0xFFE6ECFA.toInt(), 12f)
+                setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+        titleRow.addView(importButton)
+        card.addView(titleRow)
+
+        val weekField = EditText(this).apply {
+            hint = "周次"
+            setText(targetWeek.toString())
+            textSize = 12f
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_NUMBER
+            background = Ui.rounded(this@MainActivity, 0xFFF6F8FA.toInt(), 10f, 1f, Ui.LINE)
+            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+            layoutParams = LinearLayout.LayoutParams(dp(56f), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        val classField = EditText(this).apply {
+            hint = "班号"
+            setText(prefs.lateClassNo.ifEmpty { prefs.username.take(8) })
+            textSize = 12f
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_NUMBER
+            background = Ui.rounded(this@MainActivity, 0xFFF6F8FA.toInt(), 10f, 1f, Ui.LINE)
+            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginEnd = dp(8f) }
+        }
+        val metaRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10f), 0, dp(2f))
+        }
+        metaRow.addView(classField)
+        metaRow.addView(weekField)
+        card.addView(metaRow)
+
         card.addView(
             Ui.text(
                 this,
-                "第 $targetWeek 周 · 第 $startSection-$endSection 节，填了教室才添加；当天有课的显示原教室",
+                "第 9-10 节 · 按班号匹配；填了教室才添加，当天有课会跳过",
                 11f, Ui.TEXT_SECONDARY
             ).apply { setPadding(0, dp(4f), 0, dp(10f)) }
         )
@@ -775,7 +864,49 @@ class MainActivity : Activity() {
             card.addView(row)
         }
 
+        importButton.setOnClickListener {
+            val classNo = classField.text.toString().trim()
+            if (classNo.isEmpty()) {
+                Toast.makeText(this, "先填班号", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            prefs.lateClassNo = classNo
+            pendingLateImport = { fileName, weekFromName, days ->
+                val useWeek = weekFromName
+                    ?: weekField.text.toString().trim().toIntOrNull()
+                    ?: targetWeek
+                weekField.setText(useWeek.toString())
+                var filled = 0
+                for ((d, room) in days) {
+                    if (clashRooms.containsKey(d)) continue
+                    roomFields[d]?.setText(room)
+                    filled++
+                }
+                val skipped = days.keys.count { clashRooms.containsKey(it) }
+                val message = when {
+                    days.isEmpty() -> "文件里没找到班号 $classNo 的晚自习"
+                    skipped > 0 -> "已填入 $filled 天；$skipped 天本来就有课，已跳过"
+                    else -> "已从 ${fileName ?: "文件"} 填入 $filled 天，核对后点保存"
+                }
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+            val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf(
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        "application/vnd.ms-excel",
+                        "application/octet-stream"
+                    )
+                )
+            }
+            startActivityForResult(picker, REQ_IMPORT_LATE)
+        }
+
         val dialog = Dialog(this)
+        dialog.setOnDismissListener { pendingLateImport = null }
         var saveListener: () -> Unit = {}
 
         val bar = LinearLayout(this).apply {
@@ -800,6 +931,8 @@ class MainActivity : Activity() {
         card.addView(bar)
 
         saveListener = saveNight@{
+            val saveWeek = weekField.text.toString().trim().toIntOrNull()
+                ?.takeIf { it in 1..40 } ?: targetWeek
             val list = store.loadCourses().toMutableList()
             var added = 0
             var updated = 0
@@ -813,7 +946,7 @@ class MainActivity : Activity() {
                 val index = list.indexOfFirst {
                     it.custom && it.name == "晚自习" && it.day == d &&
                         it.startSection == startSection && it.endSection == endSection &&
-                        it.weeks.contains(targetWeek)
+                        it.weeks.contains(saveWeek)
                 }
                 if (index >= 0) {
                     if (list[index].room != room) {
@@ -832,7 +965,7 @@ class MainActivity : Activity() {
                         day = d,
                         startSection = startSection,
                         endSection = endSection,
-                        weeks = setOf(targetWeek),
+                        weeks = setOf(saveWeek),
                         colorIndex = Math.floorMod("晚自习".hashCode(), Ui.COURSE_COLORS.size),
                         id = UUID.randomUUID().toString(),
                         custom = true
@@ -895,6 +1028,23 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         // 登录页已直接把课表写进本地，这里只需要刷新界面
         if (requestCode == REQ_LOGIN && resultCode == RESULT_OK) reload()
+        if (requestCode == REQ_IMPORT_LATE) {
+            val callback = pendingLateImport
+            pendingLateImport = null
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null || callback == null) return
+            try {
+                val fileName = displayName(uri)
+                val weekFromName = parseWeekFromName(fileName)
+                val classNo = prefs.lateClassNo
+                val days = contentResolver.openInputStream(uri)?.use {
+                    XlsxReader.readClassRooms(it, classNo)
+                }.orEmpty()
+                callback(fileName, weekFromName, days)
+            } catch (e: Exception) {
+                Toast.makeText(this, "读取失败：${e.message ?: "不是有效的 xlsx"}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun todayIndex(): Int {
@@ -919,6 +1069,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val REQ_LOGIN = 11
+        const val REQ_IMPORT_LATE = 12
         const val REQ_NOTIFY = 12
     }
 }
