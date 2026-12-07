@@ -777,16 +777,7 @@ class MainActivity : Activity() {
         titleRow.addView(importButton)
         card.addView(titleRow)
 
-        val weekField = EditText(this).apply {
-            hint = "周次"
-            setText(targetWeek.toString())
-            textSize = 12f
-            setSingleLine()
-            inputType = InputType.TYPE_CLASS_NUMBER
-            background = Ui.rounded(this@MainActivity, 0xFFF6F8FA.toInt(), 10f, 1f, Ui.LINE)
-            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
-            layoutParams = LinearLayout.LayoutParams(dp(56f), LinearLayout.LayoutParams.WRAP_CONTENT)
-        }
+        var importedWeek: Int? = null
         val classField = EditText(this).apply {
             hint = "班号"
             setText(prefs.lateClassNo.ifEmpty { prefs.username.take(8) })
@@ -795,22 +786,23 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_NUMBER
             background = Ui.rounded(this@MainActivity, 0xFFF6F8FA.toInt(), 10f, 1f, Ui.LINE)
             setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { marginEnd = dp(8f) }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
-        val metaRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10f), 0, dp(2f))
-        }
-        metaRow.addView(classField)
-        metaRow.addView(weekField)
-        card.addView(metaRow)
+        card.addView(
+            classField,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10f) }
+        )
 
         card.addView(
             Ui.text(
                 this,
-                "第 9-10 节 · 按班号匹配；填了教室才添加，当天有课会跳过",
+                "第 9-10 节 · 按班号匹配，周次取文件名和当前周；填了教室才添加，当天有课会跳过",
                 11f, Ui.TEXT_SECONDARY
             ).apply { setPadding(0, dp(4f), 0, dp(10f)) }
         )
@@ -872,21 +864,18 @@ class MainActivity : Activity() {
             }
             prefs.lateClassNo = classNo
             pendingLateImport = { fileName, weekFromName, days ->
-                val useWeek = weekFromName
-                    ?: weekField.text.toString().trim().toIntOrNull()
-                    ?: targetWeek
-                weekField.setText(useWeek.toString())
+                importedWeek = weekFromName
                 var filled = 0
                 for ((d, room) in days) {
                     if (clashRooms.containsKey(d)) continue
                     roomFields[d]?.setText(room)
                     filled++
                 }
-                val skipped = days.keys.count { clashRooms.containsKey(it) }
-                val message = when {
-                    days.isEmpty() -> "文件里没找到班号 $classNo 的晚自习"
-                    skipped > 0 -> "已填入 $filled 天；$skipped 天本来就有课，已跳过"
-                    else -> "已从 ${fileName ?: "文件"} 填入 $filled 天，核对后点保存"
+                val weekHint = weekFromName ?: targetWeek
+                val message = if (days.isEmpty()) {
+                    "文件里没找到班号 $classNo 的晚自习"
+                } else {
+                    "已从 ${fileName ?: "文件"} 填入 $filled 天（第 $weekHint 周），核对后点保存"
                 }
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             }
@@ -931,17 +920,12 @@ class MainActivity : Activity() {
         card.addView(bar)
 
         saveListener = saveNight@{
-            val saveWeek = weekField.text.toString().trim().toIntOrNull()
-                ?.takeIf { it in 1..40 } ?: targetWeek
+            val saveWeek = importedWeek ?: targetWeek
             val list = store.loadCourses().toMutableList()
             var added = 0
             var updated = 0
-            val skipped = mutableListOf<String>()
             for (d in 1..7) {
-                if (clashRooms.containsKey(d)) {
-                    skipped.add("周${"一二三四五六日"[d - 1]}")
-                    continue
-                }
+                if (clashRooms.containsKey(d)) continue
                 val room = roomFields[d]?.text?.toString()?.trim().orEmpty()
                 val index = list.indexOfFirst {
                     it.custom && it.name == "晚自习" && it.day == d &&
@@ -981,7 +965,6 @@ class MainActivity : Activity() {
                     append("已添加 $added 节晚自习")
                     if (updated > 0) append("，更新 $updated 节教室")
                 }
-                if (skipped.isNotEmpty()) append("；${skipped.joinToString("、")}本来就有课，已跳过")
             }
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             dialog.dismiss()
